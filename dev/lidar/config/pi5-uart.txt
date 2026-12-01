@@ -1,0 +1,7 @@
+# REFERENCE SNIPPET, not a complete Pi config file.
+# On the tested Pi 5, add this only if missing from /boot/firmware/config.txt.
+# Preserve the existing file. Reboot after changing it.
+[all]
+dtoverlay=uart0-pi5
+# Verify GPIO14=TXD0, GPIO15=RXD0 and /dev/ttyAMA0 before running the sender.
+# Do not use /dev/serial0 blindly: it pointed to ttyAMA10 on our Pi.
