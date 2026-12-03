@@ -5,12 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Tune these two proportional gains independently (0.0 to 1.0).
+// Forward speed gain near obstacles (0.0 to 1.0).
 constexpr float DRIVE_KP = 1.0f; // Match the working drive sketch.
-constexpr bool ENABLE_TURRET = true; // false disables turret actuation only; feedback stays active.
-constexpr float TURRET_KP = 0.25f;
+constexpr bool ENABLE_TURRET = true; // false keeps the turret motor off.
 static_assert(DRIVE_KP >= 0.0f && DRIVE_KP <= 1.0f, "DRIVE_KP must be 0 to 1");
-static_assert(TURRET_KP >= 0.0f && TURRET_KP <= 1.0f, "TURRET_KP must be 0 to 1");
 
 // Tune these for your chassis.
 constexpr int THROTTLE_DEADZONE = 40;
@@ -95,36 +93,88 @@ uint32_t stoppedAtMs = 0;
 uint32_t directionSetAtMs = 0;
 int direction = 0;  // 0 until the first direction is selected
 
-// Turret and wheel feedback. Verify PG voltage/interface before connecting.
-constexpr int LEFT_PG = 21, RIGHT_PG = 22;
+// ---------------- Turret ----------------
+// Heading hold: the turret turns against the robot's rotation (worked out from
+// the wheel PG pulses) so it keeps facing the same way in the room.
+// Hold L / R to aim it by hand; when you let go it holds the new direction.
+// Plus toggles heading hold on/off. Minus clears a turret fault.
+// Positive turret angle = L = counter-clockwise seen from above.
+#include <esp_timer.h>
+
+constexpr bool HEADING_HOLD_AT_START = true;
+
 constexpr int TURRET_ENA = 17, TURRET_IN1 = 18, TURRET_IN2 = 19;
-constexpr int TURRET_A = 34, TURRET_B = 35;
+constexpr int TURRET_A = 34, TURRET_B = 35;  // encoder; GPIO34/35 have no pull-ups
+constexpr int LEFT_PG = 21, RIGHT_PG = 22;   // internal pull-ups enabled below
+
+constexpr bool TURRET_L_IS_IN1_HIGH = false; // bench test: R turned it anticlockwise, so flipped
+constexpr int TURRET_ENCODER_SIGN = 1;       // flip if L makes "enc" count down
+constexpr int TURRET_MANUAL_PWM = 200;       // speed while L / R is held
+constexpr int TURRET_MIN_PWM = 150;          // hold: smallest PWM that moves the turret
+constexpr int TURRET_MAX_PWM = 200;
+constexpr float TURRET_FULL_PWM_DEG = 20.0f; // hold: error that gets max PWM
+// Stop by braking (both L298N inputs LOW with ENA on shorts the motor) instead of
+// coasting. Bench logs showed the turret coasting ~200 deg after release.
+constexpr bool TURRET_BRAKE_ON_STOP = true;
+constexpr uint32_t TURRET_SETTLE_MAX_MS = 1000; // max wait for it to stop before restarting
+constexpr uint32_t TURRET_DIRECTION_CHECK_AFTER_MS = 300; // ignore leftover coasting
+
+// Speed mode (default): the turret turns at the same rate as the robot, the
+// opposite way, continuously. false = angle mode (holds a target angle, but
+// moves in small start/stop steps).
+constexpr bool TURRET_SPEED_MODE = true;
+// Which way the turret turns in response to the wheels. Flip if the turret is
+// mounted the other way round. Does not change manual L/R or the encoder.
+constexpr float TURRET_FOLLOW_SIGN = 1.0f;  // was -1 before the turret was turned around
+// Turret sensitivity (P gain), 0 to 1. 1.0 = turret turns exactly as fast as
+// the robot (opposite way); 0.5 = half as fast; 0 = off. Change it live with
+// D-pad up/down (+/-0.05) or by typing + or - in the Serial Monitor.
+constexpr float TURRET_GAIN_START = 1.0f;
+constexpr float TURRET_GAIN_STEP = 0.05f;
+static_assert(TURRET_GAIN_START >= 0.0f && TURRET_GAIN_START <= 1.0f, "TURRET_GAIN_START must be 0 to 1");
+constexpr float TURRET_SPEED_START_PWM = 140.0f;    // PWM where the turret just starts to move
+constexpr float TURRET_SPEED_PWM_PER_DEG_S = 0.5f;  // extra PWM per deg/s of turn rate
+constexpr int TURRET_SPEED_FLOOR_PWM = 120;         // never drive below this
+constexpr float TURRET_SPEED_MIN_DEG_S = 4.0f;      // slower robot turns are ignored
+constexpr float TURRET_SPEED_TRIM_GAIN = 1.5f;      // how fast measured speed corrects PWM
+constexpr float TURRET_SPEED_TRIM_MAX = 80.0f;
+constexpr float TURRET_RATE_FILTER = 0.3f;          // smoothing for rates (0-1, lower = smoother)
+constexpr float TURRET_START_DEG = 1.5f;     // hold: start correcting above this error
+constexpr float TURRET_STOP_DEG = 0.5f;      // hold: stop once inside this error
+constexpr uint32_t TURRET_STALL_MS = 1000;
+constexpr uint32_t TURRET_REVERSE_PAUSE_MS = 150;
+constexpr uint32_t TURRET_PERIOD_MS = 20;
+constexpr uint32_t TURRET_PRINT_MS = 500;
+constexpr float TURRET_COUNTS_PER_REV = 2096.0f;  // per turret motor output revolution
+constexpr float GEAR_RATIO = 5.0f;                // motor output revs per turret rev
+
 constexpr float WHEEL_DIAMETER_IN = 3.95f;
-constexpr float TRACK_IN = 20.0f;
-constexpr float GEAR_RATIO = 5.0f;
-// Nominal rising PG edges per wheel revolution: 3 * 2 pole pairs * 25.
-constexpr float LEFT_PG_PER_REV = 150.0f;
+constexpr float TRACK_IN = 20.0f;                 // distance between wheel centres
+constexpr float LEFT_PG_PER_REV = 150.0f;         // check by driving slowly and counting
 constexpr float RIGHT_PG_PER_REV = 150.0f;
-// Nominal 2096 counts per geared output revolution; verify x4 decoding convention.
-constexpr float TURRET_COUNTS_PER_REV = 2096.0f;
-// Verify with unloaded turret: positive PWM must increase signed encoder count
-// and positive signed count must correspond to CCW turret rotation from above.
-constexpr int TURRET_ENCODER_SIGN = 1;
-constexpr bool TURRET_POSITIVE_IN1_HIGH = true;
-constexpr bool TURRET_CALIBRATED = true; // Nominal datasheet counts; bench-test signs and counts before floor operation.
-constexpr float TURRET_LIMIT_DEG = 90.0f; // provisional relative to startup position
-constexpr float TURRET_REFERENCE_DEG = 10.0f; // Full PWM at this error when gain = 1.
-constexpr int TURRET_MIN_PWM = 100, TURRET_MAX_PWM = 180;
-constexpr float TURRET_DEADBAND_DEG = 0.5f;
-constexpr uint32_t TURRET_PERIOD_MS = 50;
-constexpr uint32_t TURRET_STALL_MS = 500;
+constexpr int64_t PG_MIN_INTERVAL_US = 500;       // faster pulses are motor noise
+static_assert(TURRET_START_DEG > TURRET_STOP_DEG, "Start threshold must exceed stop threshold");
+static_assert(TURRET_MIN_PWM <= TURRET_MAX_PWM && TURRET_MAX_PWM <= 255, "Bad turret PWM range");
+
 portMUX_TYPE feedbackMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t leftPulses = 0, rightPulses = 0;
+volatile int64_t leftPulseAtUs = 0, rightPulseAtUs = 0;
 volatile int32_t turretCount = 0;
 volatile uint8_t turretAB = 0;
 const int8_t DRAM_ATTR quadratureTable[16] = {0,1,-1,0,-1,0,0,1,1,0,0,-1,0,-1,1,0};
-void IRAM_ATTR leftPGISR() { portENTER_CRITICAL_ISR(&feedbackMux); ++leftPulses; portEXIT_CRITICAL_ISR(&feedbackMux); }
-void IRAM_ATTR rightPGISR() { portENTER_CRITICAL_ISR(&feedbackMux); ++rightPulses; portEXIT_CRITICAL_ISR(&feedbackMux); }
+
+void IRAM_ATTR leftPGISR() {
+  const int64_t t = esp_timer_get_time();
+  if (t - leftPulseAtUs < PG_MIN_INTERVAL_US) return;
+  leftPulseAtUs = t;
+  portENTER_CRITICAL_ISR(&feedbackMux); ++leftPulses; portEXIT_CRITICAL_ISR(&feedbackMux);
+}
+void IRAM_ATTR rightPGISR() {
+  const int64_t t = esp_timer_get_time();
+  if (t - rightPulseAtUs < PG_MIN_INTERVAL_US) return;
+  rightPulseAtUs = t;
+  portENTER_CRITICAL_ISR(&feedbackMux); ++rightPulses; portEXIT_CRITICAL_ISR(&feedbackMux);
+}
 void IRAM_ATTR turretISR() {
   portENTER_CRITICAL_ISR(&feedbackMux);
   uint8_t ab = (digitalRead(TURRET_A) << 1) | digitalRead(TURRET_B);
@@ -132,113 +182,226 @@ void IRAM_ATTR turretISR() {
   turretAB = ab;
   portEXIT_CRITICAL_ISR(&feedbackMux);
 }
-uint32_t prevLeft = 0, prevRight = 0, feedbackAt = 0, turretMovedAt = 0;
-int32_t prevTurret = 0;
-float targetTurretDeg = 0;
-float leftRPM = 0, rightRPM = 0;
-int turretDirection = 0;
-uint32_t turretStoppedAt = 0;
-bool turretFault = false;
-bool feedbackConfigured() {
-  return LEFT_PG_PER_REV > 0 && RIGHT_PG_PER_REV > 0 && TURRET_CALIBRATED;
+
+bool headingHold = HEADING_HOLD_AT_START;
+const char* turretFault = nullptr;  // nullptr = OK
+int turretManual = 0;               // +1 = L held, -1 = R held
+bool plusWasDown = false;
+float turretGain = TURRET_GAIN_START;
+uint8_t dpadWasDown = 0;
+
+void changeTurretGain(float delta) {
+  turretGain = constrain(roundf((turretGain + delta) * 100.0f) / 100.0f, 0.0f, 1.0f);
+  Serial.printf("Turret gain = %.2f\n", turretGain);
 }
+int turretDirection = 0;            // what the motor is doing now
+uint32_t turretStoppedAt = 0, turretMovedAt = 0, turretUpdatedAt = 0, turretStartedAt = 0;
+int32_t lastEncoderDelta = 0;       // encoder change over the last control period
+uint32_t prevLeft = 0, prevRight = 0;
+int32_t prevTurret = 0;
+float targetTurretDeg = 0.0f;
+float robotRateDegS = 0.0f;         // smoothed robot turn rate, + = anticlockwise
+float turretRateDegS = 0.0f;        // smoothed measured turret rate, + = anticlockwise
+int turretPwm = 0;                  // last PWM sent to ENA, for the status line
+uint16_t padButtons = 0;            // raw controller button bits, for the status line
+// Serial-monitor bench test: type l or r + Enter to drive the turret for 1 s.
+int turretTestDir = 0;
+uint32_t turretTestUntil = 0;
+int32_t turretTestStartCount = 0;
+
 void stopTurret() {
-  analogWrite(TURRET_ENA, 0);
   digitalWrite(TURRET_IN1, LOW); digitalWrite(TURRET_IN2, LOW);
+  analogWrite(TURRET_ENA, TURRET_BRAKE_ON_STOP ? 255 : 0);  // 255 here = brake, not drive
+  turretPwm = 0;
   if (turretDirection != 0) turretStoppedAt = millis();
   turretDirection = 0;
 }
+
+// Returns false while it is stopping or waiting out the reversal pause.
+bool driveTurret(int dir, int pwm, uint32_t now) {
+  if (turretDirection != 0 && dir != turretDirection) { stopTurret(); return false; }
+  if (turretDirection == 0) {
+    if (now - turretStoppedAt < TURRET_REVERSE_PAUSE_MS) return false;
+    // Let it stop before starting again, so it never fights its own momentum.
+    if (lastEncoderDelta != 0 && now - turretStoppedAt < TURRET_SETTLE_MAX_MS) return false;
+    const bool in1High = (dir > 0) == TURRET_L_IS_IN1_HIGH;
+    digitalWrite(TURRET_IN1, in1High ? HIGH : LOW);
+    digitalWrite(TURRET_IN2, in1High ? LOW : HIGH);
+    turretDirection = dir;
+    turretMovedAt = now;
+    turretStartedAt = now;
+  }
+  analogWrite(TURRET_ENA, pwm);
+  turretPwm = pwm;
+  return true;
+}
+
+void faultTurret(const char* reason) {
+  turretFault = reason;
+  stopTurret();
+  Serial.printf("TURRET FAULT: %s. Heading hold paused; L/R still work; Minus clears.\n", reason);
+}
+
+void resetTurretFault() {
+  if (turretFault == nullptr) return;
+  turretFault = nullptr;
+  Serial.println("Turret fault cleared");
+}
+
+void toggleHeadingHold() {
+  headingHold = !headingHold;
+  Serial.printf("Heading hold %s\n", headingHold ? "ON" : "OFF");
+}
+
 void setupTurret() {
   pinMode(TURRET_ENA, OUTPUT); pinMode(TURRET_IN1, OUTPUT); pinMode(TURRET_IN2, OUTPUT);
   stopTurret();
-  pinMode(LEFT_PG, INPUT); pinMode(RIGHT_PG, INPUT);
+  // PG on the BLD-305S is open-collector, so it needs a pull-up to read high.
+  pinMode(LEFT_PG, INPUT_PULLUP); pinMode(RIGHT_PG, INPUT_PULLUP);
   pinMode(TURRET_A, INPUT); pinMode(TURRET_B, INPUT);
   turretAB = (digitalRead(TURRET_A) << 1) | digitalRead(TURRET_B);
-  attachInterrupt(digitalPinToInterrupt(LEFT_PG), leftPGISR, RISING);
-  attachInterrupt(digitalPinToInterrupt(RIGHT_PG), rightPGISR, RISING);
+  attachInterrupt(digitalPinToInterrupt(LEFT_PG), leftPGISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(RIGHT_PG), rightPGISR, FALLING);
   attachInterrupt(digitalPinToInterrupt(TURRET_A), turretISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(TURRET_B), turretISR, CHANGE);
-  feedbackAt = millis();
+  turretUpdatedAt = millis();
 }
+
 void updateTurret(uint32_t now) {
-  if (!ENABLE_TURRET || !armed || turretFault || !feedbackConfigured()) stopTurret();
-  uint32_t elapsed = now - feedbackAt;
+  const uint32_t elapsed = now - turretUpdatedAt;
   if (elapsed < TURRET_PERIOD_MS) return;
-  feedbackAt = now;
+  turretUpdatedAt = now;
+
   uint32_t l, r; int32_t enc;
   portENTER_CRITICAL(&feedbackMux);
   l = leftPulses; r = rightPulses; enc = turretCount;
   portEXIT_CRITICAL(&feedbackMux);
-  uint32_t dl = l - prevLeft, dr = r - prevRight;
-  prevLeft = l; prevRight = r;
+  const uint32_t dl = l - prevLeft, dr = r - prevRight;
   const int32_t encoderDelta = enc - prevTurret;
+  prevLeft = l; prevRight = r; prevTurret = enc;
+  lastEncoderDelta = encoderDelta;
   if (encoderDelta != 0) turretMovedAt = now;
-  prevTurret = enc;
-  // Stop if sustained movement opposes the commanded direction.
+
+  // PG pulses carry no direction, so use the direction the wheels were told to go.
+  // Right wheel further than left = robot turned left (counter-clockwise).
+  const float lRev = direction * (float)dl / LEFT_PG_PER_REV;
+  const float rRev = direction * (float)dr / RIGHT_PG_PER_REV;
+  const float robotYawDeg = 180.0f * WHEEL_DIAMETER_IN / TRACK_IN * (rRev - lRev);
+  const float actualDeg = TURRET_ENCODER_SIGN * (float)enc * 360.0f / (TURRET_COUNTS_PER_REV * GEAR_RATIO);
+  const float dtS = elapsed / 1000.0f;
+  const float turretStepDeg = TURRET_ENCODER_SIGN * (float)encoderDelta * 360.0f / (TURRET_COUNTS_PER_REV * GEAR_RATIO);
+  robotRateDegS += TURRET_RATE_FILTER * (robotYawDeg / dtS - robotRateDegS);
+  turretRateDegS += TURRET_RATE_FILTER * (turretStepDeg / dtS - turretRateDegS);
+
+  static float yawSincePrint = 0.0f;
+  static uint32_t lastPrint = 0;
+  yawSincePrint += robotYawDeg;
+  if (now - lastPrint >= TURRET_PRINT_MS) {
+    Serial.printf("PG L=%lu R=%lu | robot turned %.1f deg | turret enc=%ld angle=%.1f target=%.1f | "
+                  "rate robot=%.0f turret=%.0f deg/s gain=%.2f | "
+                  "armed=%d buttons=0x%04X turret button=%s motor=%s pwm=%d A=%d B=%d | hold %s | fault: %s\n",
+                  (unsigned long)l, (unsigned long)r, yawSincePrint, (long)enc,
+                  actualDeg, targetTurretDeg, robotRateDegS, turretRateDegS, turretGain, armed ? 1 : 0, padButtons,
+                  turretManual > 0 ? "L" : turretManual < 0 ? "R" : "-",
+                  turretDirection > 0 ? "L" : turretDirection < 0 ? "R" : "off", turretPwm,
+                  digitalRead(TURRET_A), digitalRead(TURRET_B),
+                  headingHold ? "ON" : "OFF", turretFault ? turretFault : "none");
+    yawSincePrint = 0.0f;
+    lastPrint = now;
+  }
+
   static int wrongDirectionSamples = 0;
-  if (armed && turretDirection != 0 && encoderDelta != 0) {
+  if (turretDirection == 0) wrongDirectionSamples = 0;
+
+  // Bench test from the serial monitor. Runs without the controller.
+  if (turretTestDir != 0) {
+    if ((int32_t)(now - turretTestUntil) < 0) {
+      driveTurret(turretTestDir, TURRET_MANUAL_PWM, now);
+    } else {
+      stopTurret();
+      Serial.printf("TURRET TEST %s done: encoder moved %ld counts. Which way did the turret turn?\n",
+                    turretTestDir > 0 ? "L" : "R", (long)(enc - turretTestStartCount));
+      turretTestDir = 0;
+      targetTurretDeg = actualDeg;
+    }
+    return;
+  }
+
+  if (!ENABLE_TURRET || !armed) {
+    stopTurret();
+    targetTurretDeg = actualDeg;
+    return;
+  }
+
+  // Manual aiming always works, even with heading hold off or faulted.
+  if (turretManual != 0) {
+    driveTurret(turretManual, TURRET_MANUAL_PWM, now);
+    targetTurretDeg = actualDeg;  // hold wherever it is let go
+    return;
+  }
+
+  if (!headingHold || turretFault) {
+    stopTurret();
+    targetTurretDeg = actualDeg;
+    return;
+  }
+
+  // Only judge direction once it has been driven for a while, so leftover
+  // momentum from the previous move is not mistaken for a wiring problem.
+  if (turretDirection != 0 && encoderDelta != 0 &&
+      now - turretStartedAt >= TURRET_DIRECTION_CHECK_AFTER_MS) {
     if (TURRET_ENCODER_SIGN * encoderDelta * turretDirection < 0) {
-      if (++wrongDirectionSamples >= 3) {
-        turretFault = true;
-        stopTurret();
-        Serial.println("TURRET FAULT: encoder direction mismatch");
+      if (++wrongDirectionSamples >= 5) {
+        faultTurret("turret moving against the command (check TURRET_L_IS_IN1_HIGH / TURRET_ENCODER_SIGN)"); return;
       }
     } else {
       wrongDirectionSamples = 0;
     }
-  } else if (turretDirection == 0 || !armed) {
-    wrongDirectionSamples = 0;
   }
-  if (!feedbackConfigured()) {
-    static uint32_t last = 0;
-    if (now - last >= 1000) { last = now; Serial.printf("CAL PG L=%lu R=%lu turret=%ld\n", (unsigned long)l, (unsigned long)r, (long)enc); }
+
+  if (TURRET_SPEED_MODE) {
+    // Run the turret continuously at the robot's turn rate, in the opposite
+    // direction. No target angle and no travel limit.
+    static float speedTrim = 0.0f;
+    const float wantedRate = turretGain * TURRET_FOLLOW_SIGN * robotRateDegS;  // turret deg/s, + = anticlockwise
+    targetTurretDeg = actualDeg;              // unused in this mode; keeps the print readable
+    if (fabsf(wantedRate) < TURRET_SPEED_MIN_DEG_S) {
+      stopTurret(); speedTrim = 0.0f; return;
+    }
+    const int wanted = wantedRate > 0 ? 1 : -1;
+    if (turretDirection != 0 && wanted != turretDirection) {
+      stopTurret(); speedTrim = 0.0f; return;  // robot reversed its turn
+    }
+    // Feedforward from the robot's rate, plus a slow trim that corrects using
+    // the turret's measured speed so the two rates actually match.
+    if (turretDirection == wanted) {
+      speedTrim += TURRET_SPEED_TRIM_GAIN * (fabsf(wantedRate) - wanted * turretRateDegS) * elapsed / 1000.0f;
+      speedTrim = constrain(speedTrim, -TURRET_SPEED_TRIM_MAX, TURRET_SPEED_TRIM_MAX);
+    }
+    const int pwm = constrain((int)lroundf(TURRET_SPEED_START_PWM +
+                                           TURRET_SPEED_PWM_PER_DEG_S * fabsf(wantedRate) + speedTrim),
+                              TURRET_SPEED_FLOOR_PWM, 255);
+    if (!driveTurret(wanted, pwm, now)) return;
+    if (now - turretMovedAt >= TURRET_STALL_MS) {
+      faultTurret("no encoder movement (raise TURRET_SPEED_START_PWM)");
+    }
     return;
   }
-  // PG is unsigned; use the selected wheel direction, including coast.
-  // This assumes no external back-driving and no reversal during coast.
-  float lRev = direction * (float)dl / LEFT_PG_PER_REV;
-  float rRev = direction * (float)dr / RIGHT_PG_PER_REV;
-  leftRPM = lRev * 60000.0f / elapsed;
-  rightRPM = rRev * 60000.0f / elapsed;
-  float baseDeltaDeg = 180.0f * WHEEL_DIAMETER_IN / TRACK_IN * (rRev - lRev);
-  float actualDeg = TURRET_ENCODER_SIGN * (float)enc * 360.0f / (TURRET_COUNTS_PER_REV * GEAR_RATIO);
-  static float accumulatedYaw = 0.0f;
-  static uint32_t accumulatedMs = 0;
-  accumulatedYaw += baseDeltaDeg;
-  accumulatedMs += elapsed;
-  static uint32_t lastFeedbackPrint = 0;
-  if (now - lastFeedbackPrint >= 250) {
-    lastFeedbackPrint = now;
-    Serial.printf("PG L=%lu R=%lu | RPM L=%.1f R=%.1f | robot omega=%.2f deg/s | turret encoder=%ld A=%d B=%d | turret actual=%.2f target=%.2f deg | turret=%s\n",
-                  (unsigned long)l, (unsigned long)r, leftRPM, rightRPM,
-                  accumulatedYaw * 1000.0f / accumulatedMs, (long)enc,
-                  digitalRead(TURRET_A), digitalRead(TURRET_B), actualDeg, targetTurretDeg,
-                  turretFault ? "FAULT" : (!ENABLE_TURRET ? "OFF" : "OK"));
-    accumulatedYaw = 0.0f; accumulatedMs = 0;
-  }
-  if (!armed || !ENABLE_TURRET) { targetTurretDeg = actualDeg; return; }
-  if (turretFault) return;
-  targetTurretDeg -= baseDeltaDeg;
-  if (fabsf(targetTurretDeg) >= TURRET_LIMIT_DEG || fabsf(actualDeg) >= TURRET_LIMIT_DEG) {
-    turretFault = true; stopTurret(); Serial.println("TURRET FAULT: travel limit"); return;
-  }
-  float error = targetTurretDeg - actualDeg;
-  if (TURRET_KP == 0.0f || fabsf(error) <= TURRET_DEADBAND_DEG) { stopTurret(); return; }
-  int wanted = error > 0 ? 1 : -1;
-  if (turretDirection != 0 && wanted != turretDirection) { stopTurret(); return; }
-  if (turretDirection == 0) {
-    if (now - turretStoppedAt < 150) return;
-    bool high = (wanted > 0) == TURRET_POSITIVE_IN1_HIGH;
-    digitalWrite(TURRET_IN1, high ? HIGH : LOW);
-    digitalWrite(TURRET_IN2, high ? LOW : HIGH);
-    turretDirection = wanted; turretMovedAt = now;
-  }
+
+  // ---- Angle mode: hold a target angle (moves in small steps) ----
+  targetTurretDeg += turretGain * TURRET_FOLLOW_SIGN * robotYawDeg;
+
+  const float error = targetTurretDeg - actualDeg;
+  const float threshold = turretDirection == 0 ? TURRET_START_DEG : TURRET_STOP_DEG;
+  if (fabsf(error) <= threshold) { stopTurret(); return; }
+  const int wanted = error > 0 ? 1 : -1;
+  if (turretDirection != 0 && wanted != turretDirection) { stopTurret(); return; }  // overshoot
+  const int pwm = constrain((int)lroundf(TURRET_MAX_PWM * fabsf(error) / TURRET_FULL_PWM_DEG),
+                            TURRET_MIN_PWM, TURRET_MAX_PWM);
+  if (!driveTurret(wanted, pwm, now)) return;
   if (now - turretMovedAt >= TURRET_STALL_MS) {
-    turretFault = true; stopTurret(); Serial.println("TURRET FAULT: no encoder movement"); return;
+    faultTurret("no encoder movement (check encoder on 34/35, or raise TURRET_MIN_PWM)");
   }
-  const float output = fminf(1.0f, TURRET_KP * fabsf(error) / TURRET_REFERENCE_DEG);
-  int pwm = constrain((int)lroundf(output * TURRET_MAX_PWM), TURRET_MIN_PWM, TURRET_MAX_PWM);
-  analogWrite(TURRET_ENA, pwm);
 }
 
 float shapeStick(int raw, int deadzone) {
@@ -267,6 +430,7 @@ void disarmDrive(uint32_t now) {
   lidarOverrideHeld = false;
   throttle = 0.0f;
   steer = 0.0f;
+  turretManual = 0;
 }
 
 void setWheel(int svPin, int enPin, int speed) {
@@ -386,6 +550,11 @@ void summarizeScan() {
   }
 }
 
+// Diagnostics: what the Pi link is actually delivering.
+char lastBadLine[121] = "";
+uint32_t goodLines = 0, badLines = 0, badBytes = 0;
+int lastBadByte = -1;
+
 void handlePiByte(char c) {
   if (c == '\n') {
     if (!discardUntilNewline && lineLength > 0) {
@@ -393,16 +562,23 @@ void handlePiByte(char c) {
       if (lineBuffer[lineLength - 1] == '\r') --lineLength;
       lineBuffer[lineLength] = '\0';
       ScanFrame parsed;
+      char rawCopy[sizeof(lastBadLine)];
+      strlcpy(rawCopy, lineBuffer, sizeof(rawCopy));  // parseFrame edits the buffer
       if (!parseFrame(lineBuffer, parsed)) {
         frameError = true;
-      } else if (parsed.lidarId == kExpectedLidarId &&
-                 (!latestScan.valid || parsed.sequence != latestScan.sequence)) {
-        // Repeated copies of the same scan must not refresh the timeout.
-        // A new sequence may be smaller if the Pi sender has restarted.
-        parsed.receivedAtMs = millis();
-        latestScan = parsed;
-        frameError = false;
-        summarizeScan();
+        ++badLines;
+        strlcpy(lastBadLine, rawCopy, sizeof(lastBadLine));
+      } else {
+        ++goodLines;
+        if (parsed.lidarId == kExpectedLidarId &&
+            (!latestScan.valid || parsed.sequence != latestScan.sequence)) {
+          // Repeated copies of the same scan must not refresh the timeout.
+          // A new sequence may be smaller if the Pi sender has restarted.
+          parsed.receivedAtMs = millis();
+          latestScan = parsed;
+          frameError = false;
+          summarizeScan();
+        }
       }
     }
     lineLength = 0;
@@ -414,6 +590,8 @@ void handlePiByte(char c) {
                       static_cast<unsigned char>(c) > 126)) ||
       lineLength + 1 >= kLineCapacity) {
     // Do not accidentally parse the tail of a corrupt/overlong line.
+    ++badBytes;
+    lastBadByte = static_cast<unsigned char>(c);
     discardUntilNewline = true;
     lineLength = 0;
     frameError = true;
@@ -467,6 +645,10 @@ void printLidarStatus(uint32_t now) {
                 static_cast<unsigned>(kFirstFrontBin), nearestMm, nearestBin,
                 static_cast<unsigned>(unknownBins),
                 static_cast<unsigned>(kFrontBinCount));
+  Serial.printf("Pi link: good lines=%lu bad lines=%lu bad bytes=%lu (last bad byte 0x%02X, or line too long)\n",
+                (unsigned long)goodLines, (unsigned long)badLines, (unsigned long)badBytes,
+                lastBadByte < 0 ? 0 : lastBadByte);
+  if (badLines > 0) Serial.printf("Last rejected line: \"%s\"\n", lastBadLine);
   // Print the full scan for mounting calibration. Only front bins affect driving.
   if (latestScan.valid && !frameError && now - latestScan.receivedAtMs < kScanTimeoutMs) {
     Serial.print("bins 0..35:");
@@ -500,7 +682,27 @@ void setup() {
   BP32.enableVirtualDevice(false);
 }
 
+void readSerialCommands() {
+  while (Serial.available() > 0) {
+    const char c = static_cast<char>(Serial.read());
+    if (c == '+' || c == '=') { changeTurretGain(TURRET_GAIN_STEP); continue; }
+    if (c == '-' || c == '_') { changeTurretGain(-TURRET_GAIN_STEP); continue; }
+    if (c != 'l' && c != 'L' && c != 'r' && c != 'R') continue;
+    if (!ENABLE_TURRET) { Serial.println("ENABLE_TURRET is false"); continue; }
+    turretTestDir = (c == 'l' || c == 'L') ? 1 : -1;
+    turretTestUntil = millis() + 1000;
+    portENTER_CRITICAL(&feedbackMux);
+    turretTestStartCount = turretCount;
+    portEXIT_CRITICAL(&feedbackMux);
+    const bool in1High = (turretTestDir > 0) == TURRET_L_IS_IN1_HIGH;
+    Serial.printf("TURRET TEST %s: IN1(18)=%s IN2(19)=%s ENA(17) PWM=%d for 1 s\n",
+                  turretTestDir > 0 ? "L" : "R", in1High ? "HIGH" : "LOW",
+                  in1High ? "LOW" : "HIGH", TURRET_MANUAL_PWM);
+  }
+}
+
 void loop() {
+  readSerialCommands();
   pollLidar();
   const bool updated = BP32.update();
   const uint32_t now = millis();
@@ -518,6 +720,18 @@ void loop() {
     lidarOverrideHeld = pad->y();
     throttle = -shapeStick(pad->axisY(), THROTTLE_DEADZONE);
     steer = shapeStick(pad->axisRX(), STEERING_DEADZONE);
+    // L shoulder turns the turret left (CCW), R shoulder right (CW).
+    padButtons = pad->buttons();
+    // L or ZL turns the turret left, R or ZR right.
+    turretManual = ((pad->l1() || pad->l2()) ? 1 : 0) - ((pad->r1() || pad->r2()) ? 1 : 0);
+    const bool plusDown = pad->miscStart();         // Plus: heading hold on/off
+    if (plusDown && !plusWasDown) toggleHeadingHold();
+    plusWasDown = plusDown;
+    const uint8_t dpad = pad->dpad();                // D-pad up/down: turret gain
+    if ((dpad & DPAD_UP) && !(dpadWasDown & DPAD_UP)) changeTurretGain(TURRET_GAIN_STEP);
+    if ((dpad & DPAD_DOWN) && !(dpadWasDown & DPAD_DOWN)) changeTurretGain(-TURRET_GAIN_STEP);
+    dpadWasDown = dpad;
+    if (pad->miscSelect()) resetTurretFault();      // Minus: clear turret fault
   }
 
   updateLidarInterlock(now);

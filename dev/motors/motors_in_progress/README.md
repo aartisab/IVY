@@ -10,6 +10,16 @@ This package preserves the latest integrated sketch and the previously working d
 - `lidar/`: recovered Pi sender source, build/run/test scripts, UART configuration and standalone ESP receiver. See `lidar/README.md`.
 - `docs/DRIVE_LIDAR_SETUP.md`: original drive wiring, controller setup and Pi boot instructions. This predates turret integration; its instructions to leave PG disconnected apply to the old baseline only. Its old library links are historical; use the local files instead.
 
+## Controls (integrated firmware)
+
+- Centre both sticks to arm. Left stick Y = speed, right stick X = steering.
+- Heading hold (on at start): the turret turns at the robot's turn rate in the opposite direction (`TURRET_SPEED_MODE = true`), measured from wheel PG on GPIO21/22 (internal pull-ups on). The turret encoder on GPIO34/35 is used to match the turret's speed. No angle target and no travel limit.
+- Hold L / R or ZL / ZR = turn the turret by hand at `TURRET_MANUAL_PWM` (200/255). Works even if heading hold is off or faulted.
+- Plus = heading hold on/off. Minus = clear a turret fault (wheels are never stopped by a turret fault).
+- D-pad up / down = turret gain +/- 0.05 (0 to 1, starts at `TURRET_GAIN_START`). 1.0 = turret turns as fast as the robot. Also `+` / `-` in Serial Monitor.
+- Serial Monitor: type `l` or `r` + Enter to run the turret for 1 s (bench test without the controller).
+- Nintendo X = LiDAR override (bench only).
+
 ## Connections for integrated firmware
 
 | Signal | ESP32 GPIO |
@@ -39,7 +49,7 @@ For fresh builds use `lidar/pi/build.sh` and `lidar/pi/run.sh` as described in t
 1. With motor power disconnected, verify Pi scan frames and controller connection. Center sticks to arm. Left stick Y controls speed; right stick X controls steering. Nintendo X overrides LiDAR in this bench firmware; do not use around patients.
 2. With wheels lifted and turret motor power disconnected, test baseline drive and LiDAR. Front bins 35 and 0 by default; calibrate mounting. Stop 400 mm, resume 500 mm, slow zone 1000 mm. This is not complete collision protection.
 3. Flash integrated sketch with `ENABLE_TURRET=false`. Check wheel PG counts, turret encoder count, A/B and estimated robot angular velocity (deg/s) every 250 ms. Check signs and counts physically.
-4. Only after verifying feedback and safe motor hardware, enable turret for restrained bench testing. Nominal constants: 150 PG pulses/wheel revolution, 2096 quadrature counts/turret motor output revolution, 5:1 gearing, 3.95-inch wheels, 20-inch track, relative travel limit +/-90 degrees. These are not validated calibration values. PG direction is inferred from drive commands, not measured. The turret fault stops turret actuation but does not stop the wheels; this is a bench behavior, not a validated clinical safety design.
+4. Only after verifying feedback and safe motor hardware, enable turret for restrained bench testing. Nominal constants: 150 PG pulses/wheel revolution, 2096 quadrature counts/turret motor output revolution, 5:1 gearing, 3.95-inch wheels, 20-inch track. There is no turret travel limit. These are not validated calibration values. PG direction is inferred from drive commands, not measured. The turret fault stops turret actuation but does not stop the wheels; this is a bench behavior, not a validated clinical safety design.
 5. Record actual test results, board/library versions, wiring and calibration in the repo. Future work includes reliable turret compensation, multi-LiDAR support, and integration with localization and the final PCB.
 
 No source changes were made to the recovered sketches or Pi sender. No compilation, hardware test or repository push was performed for this package. UWB/localization and final PCB firmware are not included.

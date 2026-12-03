@@ -120,6 +120,7 @@ enum ControlMode {
   MODE_SERIAL
 };
 ControlMode mode = MODE_STICK;
+void setMode(ControlMode m); // explicit prototype: Arduino's auto-generated one lands above this enum
 
 bool running = false;                    // SERIAL mode on/off
 int speedPercent = DEFAULT_SPEED_PERCENT; // SERIAL mode speed
