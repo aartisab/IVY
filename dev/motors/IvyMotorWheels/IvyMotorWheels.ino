@@ -5,10 +5,11 @@
 // Tune these for your chassis.
 constexpr int THROTTLE_DEADZONE = 40;
 constexpr int STEERING_DEADZONE = 55;
-constexpr int MAX_DAC = 255;             // About 3.2 V at full stick (DAC max)
-constexpr float STEERING_GAIN = 0.65f;   // Inside wheel reduction at full steer
-constexpr bool LEFT_FORWARD_FR_HIGH = false;
-constexpr bool RIGHT_FORWARD_FR_HIGH = true;  // Starting guess for mirrored wheels
+constexpr int MAX_DAC = 255;
+constexpr float STEERING_GAIN = 0.65f;
+
+constexpr bool LEFT_FORWARD_FR_HIGH = true;
+constexpr bool RIGHT_FORWARD_FR_HIGH = true;
 
 constexpr uint32_t REPORT_TIMEOUT_MS = 250;
 constexpr uint32_t REVERSE_COAST_MS = 2000;
