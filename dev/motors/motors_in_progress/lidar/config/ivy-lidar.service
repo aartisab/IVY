@@ -1,0 +1,15 @@
+[Unit]
+Description=Ivy LiDAR scan sender
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=ivy
+SupplementaryGroups=dialout
+ExecStart=/home/ivy/rplidar_sdk/output/Linux/Release/ivy_lidar_bins --lidar /dev/ttyUSB0 --baud 460800 --id 0 --out /dev/ttyAMA0 --out-baud 115200
+Restart=always
+RestartSec=3s
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
